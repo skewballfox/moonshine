@@ -100,6 +100,16 @@ pub struct VideoStreamConfig {
 	/// How the encoder holds the stream to its bitrate.
 	#[serde(default)]
 	pub rate_control: RateControlMode,
+
+	/// Whether to lower the frame rate while the client reports losses.
+	///
+	/// When a link further away gets slower than the stream, its packets are
+	/// dropped there and every frame breaks; nothing on the host notices but
+	/// the client, which asks for recovery frames. With this enabled, those
+	/// requests lower an estimate of the rate the link carries, which recovers
+	/// while the client stays quiet, and captures are skipped while it is below
+	/// the bitrate, trading frame rate for frames that arrive whole.
+	pub adapt_to_loss: bool,
 }
 
 /// How the encoder holds the stream to its bitrate. Either way, no frame goes
@@ -162,6 +172,7 @@ impl Default for VideoStreamConfig {
 			max_packet_size: 0,
 			send_buffer_size: 0,
 			rate_control: RateControlMode::default(),
+			adapt_to_loss: true,
 		}
 	}
 }
