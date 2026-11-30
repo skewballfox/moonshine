@@ -3,7 +3,7 @@ members = [".", "tools", "ui"]
 resolver = "2"
 
 [workspace.package]
-version = "0.17.2"
+version = "0.19.2"
 
 [package]
 name = "moonshine"
@@ -38,7 +38,7 @@ crossbeam-channel = "0.5.15"
 dasp_sample = "0.11.0"
 dirs = "6.0.0"
 fec-rs = { version = "0.1.0", features = ["parallel"] }
-ferriscope = { version = "0.1.0", default-features = false }
+ferriscope = { version = "0.2.2", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 gethostname = "1.1.0"
 hex = "0.4.3"
@@ -57,7 +57,7 @@ network-interface = "2.0.5"
 notify-rust = "4.17.0"
 open = "5.3.5"
 opus = "0.3.1"
-pixelforge = { version = "0.12.1", features = ["dmabuf"] }
+pixelforge = { version = "0.14.1", features = ["dmabuf"] }
 pulseaudio = "0.3.1"
 rcgen = "0.14.8"
 rsa = "0.9.10"
@@ -75,7 +75,7 @@ shellexpand = "3.1.2"
 shlex = "2.0.1"
 # The smithay fork with the Vulkan renderer (`ferriscope-smithay`). Moonshine exchanges
 # smithay types (`Dmabuf`) with ferriscope, so both must use the same crate.
-smithay = { package = "ferriscope-smithay", version = "0.7.1", default-features = false, features = [
+smithay = { package = "ferriscope-smithay", version = "0.7.3", default-features = false, features = [
     "backend_drm",
     "backend_gbm",
     "backend_vulkan",
@@ -105,6 +105,7 @@ x509-parser = "0.18.1"
 yaml_serde = "0.10"
 zbus = { version = "5.18.0", features = ["blocking"] }
 zvariant = "5.12.0"
+if-addrs = "0.15"
 
 [dev-dependencies]
 tempfile = "3.27.0"

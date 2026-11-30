@@ -88,6 +88,7 @@ function onSnapshot(s) {
   $("#host-name").textContent = s.server.name;
   $("#rail-foot").innerHTML = `<span>Moonshine ${esc(s.server.version)}</span><span>Up ${uptime(s.server.started)}</span>`;
   if (changedPart("session", s.session)) renderSession();
+  bannerFx(!!s.session && s.session.phase === "streaming");
   if (changedPart("health", s.health)) renderHealth();
   if (changedPart("server", s.server)) renderServer();
   if (changedPart("pairing", s.pairing)) renderPair();
@@ -96,6 +97,7 @@ function onSnapshot(s) {
   if (changedPart("settings", s.settings)) syncSettings();
   if (changedPart("restart", s.restart_needed)) renderRestart();
   setNavCounts();
+  if (!old) guide.start();
 }
 
 /* ---------- Session + stats ---------- */
@@ -115,7 +117,7 @@ function renderSession() {
       <div class="panel-head"><h2>Stream</h2><span class="pill plain">Idle</span></div>
       <div class="empty">
         <h3 style="font-size:18px;font-weight:600;margin:0">No one is streaming</h3>
-        <p class="muted" style="margin:0;max-width:56ch">Open Moonlight on a paired device and select an application. The live graphs for the stream show here.</p>
+        <p class="muted" style="margin:0;max-width:56ch">Open Moonlight on a paired device and select an application${snap.server?.browser_streaming === false ? "" : ", or select Play to stream to this browser"}. The live graphs for the stream show here.</p>
       </div>
       ${stats.buckets.length ? chartsHTML(true) : ""}`;
   } else {
@@ -126,7 +128,7 @@ function renderSession() {
     el.innerHTML = `
       <div class="session-top">
         <div class="session-title"><h3>${title}</h3>${pill}</div>
-        <button class="btn sm danger" id="stop">Stop stream</button>
+        <span style="display:flex;gap:8px">${s.browser_rejoin ? '<button class="btn sm" id="join-browser">Reconnect</button>' : ""}<button class="btn sm danger" id="stop">Stop stream</button></span>
       </div>
       <div id="stop-confirm"></div>
       <dl class="facts">
@@ -144,10 +146,18 @@ function renderSession() {
       $("#stop-yes").onclick = async () => { $("#stop-yes").disabled = true; await act("stop_session"); };
     };
   }
+  // Play in this browser: from the menu always, and next to Stop stream to reconnect to the
+  // session of a browser that lost its stream.
+  const off = snap.server?.browser_streaming === false;
+  $("#play").hidden = off;
+  const joinButton = $("#join-browser");
+  if (joinButton && off) joinButton.remove();
+  else if (joinButton) joinButton.onclick = () => { location.href = "/play"; };
   bindCharts();
   drawAll();
 }
 
+/* ---------- Stream in the browser ---------- */
 function chartsHTML(idle) {
   const leg = STAGES.map(([k, l]) => `<span><i style="background:var(--s-${k})"></i>${l}</span>`).join("") + `<span><i style="background:var(--fg);height:2px"></i>Slowest frame</span>`;
   return `<div class="charts-head">
@@ -408,6 +418,13 @@ function renderClients() {
 /* ---------- Applications ---------- */
 const openScanners = new Set();
 let scannersSeen = false;
+/// A button that streams the application to this browser, when browser streaming is on and
+/// Moonlight lists the application (a hidden one is not in the library).
+function playButton(title) {
+  if (snap.server?.browser_streaming === false) return "";
+  const app = (snap.library || []).find(a => a.title === title);
+  return app ? `<a class="btn sm" href="/play?app=${encodeURIComponent(app.id)}">Play</a>` : "";
+}
 function appRow(title, sub, hidden, actions) {
   return `<div class="row${hidden ? " dim" : ""}">
       <div class="avatar" style="background:${colorOf(title)}">${esc(initials(title))}</div>
@@ -426,10 +443,10 @@ function renderApps() {
   $("#show-hidden-lbl").textContent = `Show hidden (${hiddenN})`;
   const match = t => !q || t.toLowerCase().includes(q);
   const kinds = Object.fromEntries(snap.scanner_kinds.map(k => [k.kind, k]));
-  const own = snap.applications.filter(a => match(a.form.title));
+  const own = snap.applications.filter(a => match(a.form.title)).sort((a, b) => a.form.title.localeCompare(b.form.title, undefined, { sensitivity: "base" }));
   let html = `<div class="panel">
       <div class="panel-head"><div><h2>Your applications</h2><p class="muted" style="margin:2px 0 0;font-size:13px">Saved in config.toml.</p></div><button class="btn primary sm" id="add-app">Add application</button></div>
-      <div class="list">${own.length ? own.map(a => appRow(a.form.title, a.form.command, false, `<button class="btn sm" data-editapp="${a.index}">Edit</button>`)).join("") : `<p class="empty-note">${q ? "No applications match the search." : "No applications yet."}</p>`}</div>
+      <div class="list">${own.length ? own.map(a => appRow(a.form.title, a.form.command, false, `${playButton(a.form.title)}<button class="btn sm" data-editapp="${a.index}">Edit</button>`)).join("") : `<p class="empty-note">${q ? "No applications match the search." : "No applications yet."}</p>`}</div>
     </div>
     <div class="section-head">
       <div><h2 class="sec">Scanners</h2><p class="muted" style="margin:2px 0 0">Scanners add apps by themselves and update the list when you install or remove something.${snap.scanned_at ? " Last scan " + rel(snap.scanned_at) + "." : ""}</p></div>
@@ -445,7 +462,7 @@ function renderApps() {
         <div class="scanner-meta"><span class="muted num">${s.applications.length} apps${hid ? ` · ${hid} hidden` : ""}</span>
           <button class="btn sm ghost" data-editscanner="${s.index}">Edit</button></div>
       </summary>
-      <div class="list">${list.length ? list.map(a => appRow(a.title, "", a.hidden, `<button class="btn sm ghost" data-hide="${esc(a.title)}" data-hidden="${a.hidden}">${a.hidden ? "Show" : "Hide"}</button>`)).join("")
+      <div class="list">${list.length ? list.map(a => appRow(a.title, "", a.hidden, `${playButton(a.title)}<button class="btn sm ghost" data-hide="${esc(a.title)}" data-hidden="${a.hidden}">${a.hidden ? "Show" : "Hide"}</button>`)).join("")
         : `<p class="empty-note">${q ? "No apps match the search." : "This scanner found no apps."}</p>`}</div>
     </details>`;
   }).join("") : `<p class="empty-note">No scanners. Add one to list your Steam games or desktop apps.</p>`;
@@ -569,7 +586,7 @@ function syncSettings() {
 
 function control(s) {
   const v = draft[s.key], id = "s-" + s.key;
-  if (s.kind === "bool") return `<label class="switch"><input type="checkbox" id="${id}" ${v ? "checked" : ""} aria-label="${esc(s.label)}"><span>${v ? "On" : "Off"}</span></label>`;
+  if (s.kind === "bool") return `<label class="switch"><input type="checkbox" id="${id}" ${v ? "checked" : ""} ${s.read_only ? "disabled" : ""} aria-label="${esc(s.label)}"><span>${v ? "On" : "Off"}</span></label>`;
   if (s.kind === "range") return `<div style="display:grid;gap:2px;width:100%"><div class="range"><input type="range" id="${id}" min="${s.min ?? 0}" max="${s.max ?? 100}" step="5" value="${v}" aria-label="${esc(s.label)}" aria-valuetext="${v} percent"><output for="${id}" id="o-${s.key}">${v}${esc(s.unit || "")}</output></div>
     <div class="range-scale" aria-hidden="true"><span>${s.min ?? 0}${esc(s.unit || "")}</span><span>${Math.round(((s.min ?? 0) + (s.max ?? 100)) / 2)}${esc(s.unit || "")}</span><span>${s.max ?? 100}${esc(s.unit || "")}</span></div></div>`;
   if (s.kind === "choice") return `<select id="${id}" aria-label="${esc(s.label)}">${(s.options || []).map(o => `<option value="${esc(o.value)}" ${o.value === v ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select>`;
@@ -702,6 +719,236 @@ function setNavCounts() {
   const u = changed().length, nu = $("#nav-unsaved"); nu.textContent = u; nu.hidden = !u;
   renderBell();
 }
+
+/* ---------- Banner ---------- */
+// While a client streams, moonlight flows down the beam into the staff's crystal and the crystal pulses.
+// One canvas pixel is one banner pixel. The geometry mirrors assets/banner-src/banner.py: the UI banner is
+// render(1280, 120, 250) with the top 8 rows cut off, shown at 2x.
+const bannerFx = (() => {
+  const cv = $("#mast-fx"), img = $(".mast img"), g = cv.getContext("2d");
+  const X0 = 240, Y0 = 8, W = cv.width, H = cv.height;        // canvas origin in render() pixels
+  const MX = 370 - X0, MY = 40 - Y0, MR = 25;                  // moon
+  const CX = 263 - X0, CY = 15 - Y0;                           // crystal on the staff
+  const BL = Math.hypot(CX - MX, CY - MY), UX = (CX - MX) / BL, UY = (CY - MY) / BL;
+  const bw = t => MR * .9 * Math.max(0, 1 - t) ** .75 + 2.5;  // beam half-width, as in banner.py
+  const B4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+  const bayer = (x, y) => (B4[((y + Y0) & 3) * 4 + ((x + X0) & 3)] + .5) / 16;
+  const LIGHT = [236, 240, 255], MID = [170, 180, 245];
+  const rgb = c => `rgb(${c})`;
+  const T0 = (MR + 1) / BL;                                    // the beam leaves the moon here
+
+  // Beam pixels: position along the beam (0 = moon, 1 = crystal) and closeness to the beam's center line.
+  const beam = [], halo = [];
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const t = ((x - MX) * UX + (y - MY) * UY) / BL, sd = (x - MX) * -UY + (y - MY) * UX, w = bw(t);
+    if (t >= 0 && t <= 1.02 && Math.abs(sd) < w && Math.hypot(x + .5 - MX, y + .5 - MY) > MR + .5)
+      beam.push({ i: (y * W + x) * 4, t, e: 1 - Math.abs(sd) / w, b: bayer(x, y) });
+    const d = Math.hypot(x - CX, y - CY);
+    if (d > 6.5 && d < 13) halo.push({ x, y, f: 1 - (d - 6.5) / 6.5, b: bayer(x, y) });
+  }
+  const data = g.createImageData(W, H);
+
+  // Motes of light that drift down the beam and funnel into the crystal.
+  const gauss = () => (Math.random() + Math.random() + Math.random() - 1.5) / 1.5;
+  const mote = t => ({ t, s: gauss() * .8, v: .05 + Math.random() * .04, ph: Math.random() * 6.3, kind: Math.random() });
+  const motes = Array.from({ length: 36 }, () => mote(T0 + Math.random() * (1 - T0)));
+
+  let on = false, raf = 0, last = 0, time = 0, offAt = 0, energy = 0;
+  const still = matchMedia("(prefers-reduced-motion: reduce)");
+
+  function step(dt) {
+    energy *= Math.exp(-dt * 1.5);
+    for (const m of motes) {
+      m.t += m.v * (.6 + .8 * m.t) * dt;
+      if (m.t >= .97) { energy = Math.min(.4, energy + .08); Object.assign(m, mote(T0 + Math.random() * .05)); }
+    }
+  }
+
+  function draw() {
+    // Bands of brighter light that travel along the beam, dithered like the banner.
+    const d = data.data; d.fill(0);
+    for (const p of beam) {
+      const k = (.5 + .5 * Math.cos(2 * Math.PI * (p.t - time * .05) * 3)) ** 2.5 * p.e ** .7 * (.5 + .5 * p.t);
+      if (k * .9 <= p.b) continue;
+      const c = k > .45 ? LIGHT : MID;
+      d[p.i] = c[0]; d[p.i + 1] = c[1]; d[p.i + 2] = c[2]; d[p.i + 3] = c === LIGHT ? 176 : 136;
+    }
+    g.putImageData(data, 0, 0);
+
+    // The crystal: a slow pulse, lifted by each mote that arrives.
+    const pulse = Math.min(1, .25 + .5 * (.5 - .5 * Math.cos(2 * Math.PI * time / 4.5)) + energy);
+    g.fillStyle = rgb(MID); g.globalAlpha = .6;
+    for (const h of halo) if (pulse * h.f * .6 > h.b) g.fillRect(h.x, h.y, 1, 1);
+    g.fillStyle = rgb(LIGHT);
+    const ext = Math.round(pulse * 3);
+    for (let a = 0; a < 8; a++) {
+      const L = a % 2 ? 8 : 15, ca = Math.cos(a * Math.PI / 4), sa = Math.sin(a * Math.PI / 4);
+      for (let r = L; r < L + ext; r++) {
+        g.globalAlpha = .75 * (1 - (r - L) / 4);
+        g.fillRect(CX + Math.round(ca * r), CY + Math.round(sa * r), 1, 1);
+      }
+    }
+    g.globalAlpha = Math.max(0, pulse - .5);                   // the cyan half of the crystal charges to white
+    for (let dy = -6; dy <= 6; dy++) g.fillRect(CX + 1, CY + dy, 3 - (Math.abs(dy) >> 1), 1);
+
+    for (const m of motes) {
+      const lat = m.s * bw(m.t) + Math.sin(time * 1.3 + m.ph) * .6;
+      const x = Math.round(MX + UX * BL * m.t - UY * lat), y = Math.round(MY + UY * BL * m.t + UX * lat);
+      const a = Math.ceil(Math.min(1, (m.t - T0) / .08) * (.55 + .45 * m.t) * 3) / 3;
+      if (a <= 0) continue;
+      g.fillStyle = rgb(MID);
+      if (m.kind < .4) {                                       // a streak with a fading tail
+        for (let k = 1; k <= 3; k++) { g.globalAlpha = a * (1 - k / 4); g.fillRect(Math.round(x - UX * k), Math.round(y - UY * k), 1, 1); }
+      } else if (m.kind < .65 && Math.sin(time * 4 + m.ph) > 0) { // a twinkling four-point star
+        g.globalAlpha = a; g.fillRect(x - 1, y, 3, 1); g.fillRect(x, y - 1, 1, 3);
+      }
+      g.fillStyle = rgb(LIGHT); g.globalAlpha = a;
+      g.fillRect(x, y, 1, 1);
+    }
+    g.globalAlpha = 1;
+  }
+
+  function frame(ts) {
+    raf = 0;
+    if (still.matches || (!on && ts - offAt > 1600)) { g.clearRect(0, 0, W, H); return; }
+    raf = requestAnimationFrame(frame);
+    if (ts - last < 1000 / 30 - 2) return;                     // 30 fps is enough for slow light
+    const dt = Math.min(.1, (ts - last) / 1000); last = ts;
+    time += dt; step(dt); draw();
+  }
+
+  // The image is object-fit: cover, anchored left; follow its scale so the canvas stays on the beam.
+  function place() {
+    const s = Math.max(img.clientWidth / 2560, img.clientHeight / 214), px = 2 * s;
+    cv.style.left = X0 * px + "px";
+    cv.style.top = (img.clientHeight - 214 * s) / 2 + "px";
+    cv.style.width = W * px + "px"; cv.style.height = H * px + "px";
+  }
+  new ResizeObserver(place).observe(img);
+
+  return function set(v) {
+    if (v === on) return;
+    on = v;
+    cv.classList.toggle("on", on);
+    if (!on) offAt = performance.now();
+    else if (!raf && !still.matches) { last = performance.now(); raf = requestAnimationFrame(frame); }
+  };
+})();
+
+/* ---------- Guide ---------- */
+// A tour for new users: the page goes dark except one part, and a card tells what that part does.
+// It opens by itself until the user turns it off.
+const guide = (() => {
+  const KEY = "moonshine-guide";
+  const STEPS = [
+    { page: "home", sel: "nav.rail", title: "Pages", text: "The control panel has five pages. Select a page here to open it." },
+    { page: "home", sel: "#session", title: "Stream", text: "This panel shows which device streams which application. While a device streams, live graphs show the latency, bitrate and frame rate. You can also stop the stream here." },
+    { page: "home", sel: "#play", when: () => snap?.server?.browser_streaming !== false, title: "Play in this browser", text: "Select play to stream an application to this browser." },
+    { page: "home", sel: "#page-home .panel:has(#health)", title: "Health", text: "When Moonshine starts, it checks the GPU, the encoders and the ports. A warning tells you what to repair. After a repair, select Check again." },
+    { page: "home", sel: "#bell", title: "Notifications", text: "The bell shows pairing requests, health warnings and stream events. The number shows how many you did not read." },
+    { page: "clients", sel: "#pair-panel", title: "Pair a device", text: "To add a device, select this computer in Moonlight. Moonlight shows a PIN. Type that PIN here. Turn off Allow new devices to refuse all new devices." },
+    { page: "clients", sel: "#page-clients .panel:has(#client-list)", title: "Paired devices", text: "These devices can stream from this computer. Rename a device to find it easily. Unpair a device to remove its access." },
+    { page: "apps", sel: "#app-list > .panel:first-child", title: "Your applications", text: "Add an application with a name and a command. Clients show it in their app list." },
+    { page: "apps", sel: "#app-list > .section-head", title: "Scanners", text: "A scanner finds your Steam games or desktop apps. It updates the list when you install or remove something. Hide an app that you do not want to see in Moonlight." },
+    { page: "config", sel: "#settings > :first-child", title: "Settings", text: "Each setting shows when a change takes effect: now, at the next stream, or after a restart. Select Save to write your changes to config.toml." },
+    { page: "logs", sel: "#report", title: "Logs", text: "This page shows the latest messages from Moonshine. If you find a bug, download the report and attach it to the issue." }
+  ];
+  const get = () => { try { return localStorage.getItem(KEY); } catch (e) { return null; } };
+  const put = v => { try { localStorage.setItem(KEY, v); } catch (e) { /* storage blocked */ } };
+  // The steps for this server: a step with `when` shows only when its condition is true.
+  let steps = STEPS;
+  let ui = null, i = 0, raf = 0, last = "", from = "", inerted = [], focusBack = null;
+
+  // The part to light up. If it is not on the page (for example, no settings yet), light up the page heading.
+  function target(s) {
+    const t = $(s.sel);
+    if (t && t.getClientRects().length) return t;
+    return s.page ? $(`#page-${s.page} .page-head`) : null;
+  }
+
+  function show(n) {
+    i = n; last = "";
+    const s = steps[i];
+    if (s.page && location.hash.slice(1) !== s.page) { location.hash = s.page; route(); }
+    const t = target(s);
+    if (t) t.scrollIntoView({ block: t.offsetHeight < innerHeight * .6 ? "center" : "start" });
+    ui.card.innerHTML = `
+      <div class="guide-step">${i + 1} / ${steps.length}</div>
+      <h2 id="guide-title">${esc(s.title)}</h2>
+      <p id="guide-text">${esc(s.text)}</p>
+      <label class="switch guide-off"><input type="checkbox" id="guide-off" ${ui.off ? "checked" : ""}><span>Do not show the guide at start</span></label>
+      <div class="guide-actions">
+        <button class="btn sm ghost" data-g="close">Close</button><span class="grow"></span>
+        ${i ? '<button class="btn sm" data-g="back">Back</button>' : ""}
+        <button class="btn sm primary" data-g="next">${i === steps.length - 1 ? "Done" : "Next"}</button>
+      </div>`;
+    $("#guide-off").onchange = e => { ui.off = e.target.checked; };
+    $$("[data-g]", ui.card).forEach(b => b.onclick = () => ({ close, back: () => show(i - 1), next })[b.dataset.g]());
+    $('[data-g="next"]', ui.card).focus();
+  }
+  const next = () => i < steps.length - 1 ? show(i + 1) : close();
+
+  // Follow the part every frame: the page renders again when new data arrives, and it can scroll or resize.
+  function track() {
+    raf = requestAnimationFrame(track);
+    const t = target(steps[i]); if (!t) return;
+    const r = t.getBoundingClientRect(), vw = document.documentElement.clientWidth, vh = innerHeight, pad = 6, g = 12;
+    const top = Math.max(4, r.top - pad), bot = Math.min(vh - 4, r.bottom + pad), left = Math.max(4, r.left - pad), right = Math.min(vw - 4, r.right + pad);
+    const cw = ui.card.offsetWidth, ch = ui.card.offsetHeight;
+    const key = [top, bot, left, right, vw, vh, cw, ch].join();
+    if (key === last) return; last = key;
+    Object.assign(ui.hole.style, { top: top + "px", left: left + "px", width: Math.max(0, right - left) + "px", height: Math.max(0, bot - top) + "px" });
+    // Below the part, then above, then at its right or left, and else over its bottom.
+    const clampX = x => Math.max(g, Math.min(vw - cw - g, x)), clampY = y => Math.max(g, Math.min(vh - ch - g, y));
+    let x, y;
+    if (bot + g + ch <= vh - g) { x = clampX(left); y = bot + g; }
+    else if (top - g - ch >= g) { x = clampX(left); y = top - g - ch; }
+    else if (right + g + cw <= vw - g) { x = right + g; y = clampY(top); }
+    else if (left - g - cw >= g) { x = left - g - cw; y = clampY(top); }
+    else { x = clampX(left); y = vh - ch - g; }
+    ui.card.style.left = x + "px"; ui.card.style.top = y + "px";
+  }
+
+  function onKey(e) {
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); next(); }
+    else if (e.key === "ArrowLeft" && i) { e.preventDefault(); show(i - 1); }
+  }
+
+  function open() {
+    if (ui) return;
+    toggleBell(false);
+    $("#modal-root").innerHTML = "";
+    from = location.hash || "#home";
+    focusBack = document.activeElement;
+    const root = document.createElement("div");
+    root.innerHTML = `<div class="guide-block"></div><div class="guide-hole"></div>
+      <div class="guide-card" role="dialog" aria-modal="true" aria-labelledby="guide-title" aria-describedby="guide-text"></div>`;
+    // Everything behind the guide is out of reach for the mouse and the keyboard.
+    inerted = [...document.body.children].filter(el => !el.inert);
+    inerted.forEach(el => { el.inert = true; });
+    document.body.appendChild(root);
+    steps = STEPS.filter(s => !s.when || s.when());
+    ui = { root, hole: $(".guide-hole", root), card: $(".guide-card", root), off: get() !== "on" };
+    document.addEventListener("keydown", onKey, true);
+    show(0);
+    raf = requestAnimationFrame(track);
+  }
+
+  function close() {
+    if (!ui) return;
+    put(ui.off ? "off" : "on");
+    cancelAnimationFrame(raf);
+    document.removeEventListener("keydown", onKey, true);
+    ui.root.remove(); ui = null;
+    inerted.forEach(el => { el.inert = false; }); inerted = [];
+    if (location.hash !== from) { location.hash = from; route(); }
+    if (focusBack && focusBack.focus) focusBack.focus();
+  }
+
+  // At start, wait for the first data so the panels have their size.
+  return { start() { if (get() !== "off") requestAnimationFrame(open); } };
+})();
 
 /* ---------- Theme ---------- */
 const THEMES = ["auto", "light", "dark"];

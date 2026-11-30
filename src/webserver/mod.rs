@@ -356,7 +356,10 @@ impl Webserver {
 
 		let response = if https {
 			match (request.method(), request.uri().path()) {
-				(&Method::GET, "/serverinfo") => self.server_info(params, local_address, mac_address, https).await,
+				(&Method::GET, "/serverinfo") => {
+					self.server_info(local_address, mac_address, https, &peer_cert_fingerprint)
+						.await
+				},
 				(&Method::GET, "/applist") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
 						return Ok(resp);
@@ -411,7 +414,10 @@ impl Webserver {
 			}
 		} else {
 			match (request.method(), request.uri().path()) {
-				(&Method::GET, "/serverinfo") => self.server_info(params, local_address, mac_address, https).await,
+				(&Method::GET, "/serverinfo") => {
+					self.server_info(local_address, mac_address, https, &peer_cert_fingerprint)
+						.await
+				},
 				(&Method::GET, "/pair") => {
 					if !self.pairing_enabled() {
 						tracing::warn!("Pairing is disabled in configuration.");
@@ -568,10 +574,10 @@ impl Webserver {
 
 	async fn server_info(
 		&self,
-		params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
 		mac_address: Option<String>,
 		https: bool,
+		peer_cert_fingerprint: &Option<String>,
 	) -> Response<Full<Bytes>> {
 		let session_context = match self.session_manager.get_session_context().await {
 			Ok(session_context) => session_context,
@@ -582,14 +588,12 @@ impl Webserver {
 			},
 		};
 
-		// Seems we should only say we paired when using HTTPS.
-		let paired = if https {
-			match params.get("uniqueid") {
-				Some(unique_id) if self.client_manager.is_paired(unique_id.clone()).unwrap_or(false) => "1",
-				Some(_) | None => "0",
-			}
-		} else {
-			"0"
+		// Only HTTPS carries the client certificate, which is what pairing
+		// registers. The `uniqueid` parameter is not unique: Moonlight clients
+		// share a default one, so keying on it reports a new device as paired.
+		let paired = match peer_cert_fingerprint {
+			Some(fingerprint) if https && self.client_manager.is_cert_paired(fingerprint).unwrap_or(false) => "1",
+			_ => "0",
 		};
 
 		let local_ip = local_address.map(|addr| addr.ip().to_string()).unwrap_or_default();
@@ -667,14 +671,6 @@ impl Webserver {
 
 		let params: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
 
-		let unique_id = match params.get("uniqueid") {
-			Some(unique_id) => unique_id,
-			None => {
-				tracing::warn!("Missing 'uniqueid' in PIN submission.");
-				return bad_request("Bad request.".to_string());
-			},
-		};
-
 		let pin = match params.get("pin") {
 			Some(pin) => pin,
 			None => {
@@ -682,8 +678,32 @@ impl Webserver {
 				return bad_request("Bad request.".to_string());
 			},
 		};
+		if !crate::clients::is_valid_pin(pin) {
+			tracing::warn!("Received a PIN that is not 4 digits.");
+			return bad_request("The PIN must be the 4 digits that Moonlight shows.".to_string());
+		}
 
-		let response = self.client_manager.register_pin(unique_id, pin);
+		// Without a unique id, the PIN goes to the one request that waits for it. Moonlight clients
+		// all send the same unique id, so it rarely says which request a PIN is for.
+		let unique_id = match params.get("uniqueid") {
+			Some(unique_id) => unique_id.clone(),
+			None => match self.client_manager.pairing_requests().as_slice() {
+				[request] => request.id.clone(),
+				[] => {
+					tracing::warn!("Received a PIN, but no pairing request waits for one.");
+					return text_response(StatusCode::NOT_FOUND, "No pairing request waits for a PIN.");
+				},
+				_ => {
+					tracing::warn!("Received a PIN without a unique id, but several pairing requests wait for one.");
+					return text_response(
+						StatusCode::CONFLICT,
+						"Several pairing requests wait for a PIN; pass the uniqueid of one.",
+					);
+				},
+			},
+		};
+
+		let response = self.client_manager.register_pin(&unique_id, pin);
 		match response {
 			Ok(()) => {
 				tracing::info!("PIN registered successfully.");
@@ -933,6 +953,43 @@ impl Webserver {
 			},
 		};
 
+		let layout = |channels: AudioChannels| match channels {
+			AudioChannels::Stereo => "stereo",
+			AudioChannels::Surround51 => "5.1",
+			AudioChannels::Surround71 => "7.1",
+		};
+		// The running encoders stay as they are, so a client that wants another audio layout or
+		// dynamic range could not decode the stream. (A browser can start a session that differs
+		// from what this client asks for.)
+		if let Some(status) = self.session_manager.status().await {
+			let channels = params
+				.get("surroundAudioInfo")
+				.and_then(|s| s.parse::<u32>().ok())
+				.map(|info| AudioChannels::from_wire_or_stereo((info & 0xFFFF) as u8));
+			if let Some(channels) = channels.filter(|channels| *channels != status.context.audio_channels) {
+				let message = format!(
+					"The running session has {} audio, and this client asks for {}. Stop the session first, or change the client's audio setting.",
+					layout(status.context.audio_channels),
+					layout(channels),
+				);
+				tracing::warn!("{message}");
+				return xml_error(400, &message);
+			}
+			let hdr = params
+				.get("hdrMode")
+				.and_then(|s| s.parse::<u32>().ok())
+				.map(|mode| mode != 0);
+			if let Some(hdr) = hdr.filter(|hdr| *hdr != status.context.hdr) {
+				let message = format!(
+					"The running session streams {}, and this client asks for {}. Stop the session first, or change the client's HDR setting.",
+					if status.context.hdr { "HDR" } else { "SDR" },
+					if hdr { "HDR" } else { "SDR" },
+				);
+				tracing::warn!("{message}");
+				return xml_error(400, &message);
+			}
+		}
+
 		match self
 			.session_manager
 			.update_keys(SessionKeyData {
@@ -1052,6 +1109,13 @@ fn rtsp_host(ip: IpAddr) -> String {
 fn bad_request(message: String) -> Response<Full<Bytes>> {
 	Response::builder()
 		.status(StatusCode::BAD_REQUEST)
+		.body(Full::new(Bytes::from(message)))
+		.unwrap()
+}
+
+fn text_response(status: StatusCode, message: &'static str) -> Response<Full<Bytes>> {
+	Response::builder()
+		.status(status)
 		.body(Full::new(Bytes::from(message)))
 		.unwrap()
 }

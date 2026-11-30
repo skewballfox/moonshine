@@ -5,6 +5,7 @@ use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::gpu::GpuContext;
 use crate::session::SessionKeysReceiver;
 use crate::session::compositor::CompositorFrames;
 use crate::session::compositor::frame::HdrModeState;
@@ -19,7 +20,33 @@ mod shard_batch;
 pub use crate::session::compositor::frame::FrameColorSpace;
 use gso_socket::UdpGsoSocket;
 pub(crate) use pipeline::KcmpProbe;
-use pipeline::{MAX_FRAMES_IN_FLIGHT, PacketBatch, VideoPipeline};
+use pipeline::{BatchPayload, MAX_FRAMES_IN_FLIGHT, PacketBatch, VideoPipeline};
+
+/// An encoded frame for a sink that does its own framing (the browser).
+#[derive(Debug)]
+pub struct EncodedFrame {
+	/// The bitstream: Annex B for H.264 and HEVC, OBUs for AV1.
+	pub data: Vec<u8>,
+	pub key_frame: bool,
+	/// Whether the frame recovers from a reference frame invalidation.
+	pub recovery: bool,
+	/// Counts from 1 after each reset of the stream.
+	pub frame_number: u32,
+	/// When the compositor made the frame.
+	pub captured_at: std::time::Instant,
+}
+
+/// Where the video stream sends its frames. There is one encoder per session; a takeover only
+/// changes the sink.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum VideoSink {
+	/// The GameStream client, at the address its PINGs come from.
+	#[default]
+	GameStream,
+	/// A browser. The sender waits when this channel is full, so the pipeline drops captures
+	/// before it encodes them.
+	Browser(mpsc::Sender<EncodedFrame>),
+}
 
 /// Configuration for the video stream.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,6 +175,22 @@ impl Default for VideoStreamConfig {
 			adapt_to_loss: true,
 		}
 	}
+}
+
+/// The video bitrate that keeps a stream within `configured` bits per second,
+/// as Sunshine computes it from `x-ml-video.configuredBitrateKbps` in
+/// `cmd_announce()` (src/rtsp.cpp): take off the FEC parity (unless over 80%),
+/// then the audio bitrate (at most a fifth of what's left), then 500 kb/s for
+/// packet headers and control traffic (at most a tenth). The caps stop a low
+/// bitrate from leaving almost nothing for video.
+pub fn video_bitrate_within(configured: usize, fec_percentage: u8, audio_bitrate: usize) -> usize {
+	let mut bitrate = configured as u64;
+	if fec_percentage <= 80 {
+		bitrate = bitrate * (100 - u64::from(fec_percentage)) / 100;
+	}
+	bitrate -= (audio_bitrate as u64).min(bitrate / 5);
+	bitrate -= 500_000.min(bitrate / 10);
+	bitrate as usize
 }
 
 /// Average frames a keyframe burst spans, FEC included, for sizing the
@@ -470,6 +513,8 @@ pub(crate) struct VideoStreamHandle {
 	fec_status_tx: broadcast::Sender<(u16, u16)>,
 	/// Set by a resume; the packet handler fires the reset on the client's next PING.
 	resume_pending: Arc<AtomicBool>,
+	/// Where the frames go.
+	sink: Arc<watch::Sender<VideoSink>>,
 }
 
 impl VideoStreamHandle {
@@ -517,11 +562,21 @@ impl VideoStreamHandle {
 	pub fn start_signal(&self) -> StartSignal {
 		self.start.clone()
 	}
+
+	/// Send the frames somewhere else. A switch to a browser resets the stream (frame counters and
+	/// a key frame) at once; a switch to GameStream waits for the client's PING, as a resume does.
+	pub fn set_sink(&self, sink: VideoSink) {
+		if matches!(sink, VideoSink::GameStream) {
+			self.request_reset();
+		}
+		self.sink.send_replace(sink);
+	}
 }
 
 pub(crate) struct VideoStream {
 	socket: UdpGsoSocket,
 	frames: CompositorFrames,
+	gpu: GpuContext,
 	hdr_metadata_tx: watch::Sender<HdrModeState>,
 	stats_tx: StatsSender,
 }
@@ -531,6 +586,7 @@ impl VideoStream {
 		config: VideoStreamConfig,
 		address: String,
 		frames: CompositorFrames,
+		gpu: GpuContext,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		_stop: ShutdownManager<SessionShutdownReason>,
 		stats_tx: StatsSender,
@@ -549,6 +605,7 @@ impl VideoStream {
 		Ok(Self {
 			socket,
 			frames,
+			gpu,
 			hdr_metadata_tx,
 			stats_tx,
 		})
@@ -565,6 +622,7 @@ impl VideoStream {
 		let Self {
 			socket,
 			frames,
+			gpu,
 			hdr_metadata_tx,
 			stats_tx,
 		} = self;
@@ -604,6 +662,8 @@ impl VideoStream {
 		// channel never holds more than the in-flight limit.
 		let (packet_tx, packet_rx) = mpsc::channel::<PacketBatch>(MAX_FRAMES_IN_FLIGHT);
 
+		let (sink_tx, sink_rx) = watch::channel(VideoSink::GameStream);
+
 		// Spawn packet handler — gated behind start.
 		spawn_handle_video_packets(
 			packet_rx,
@@ -612,11 +672,13 @@ impl VideoStream {
 			reset_tx.clone(),
 			resume_pending.clone(),
 			stop.clone(),
+			sink_rx.clone(),
 		);
 
 		// Spawn pipeline thread — gated behind start.
 		VideoPipeline::new(
 			frames,
+			gpu,
 			config,
 			context,
 			keys_rx,
@@ -630,6 +692,7 @@ impl VideoStream {
 			hdr_metadata_tx,
 			start.waiter(),
 			stats_tx,
+			sink_rx,
 		)
 		.map_err(|()| tracing::error!("Failed to create video pipeline"))?;
 
@@ -639,6 +702,7 @@ impl VideoStream {
 			invalidate_tx,
 			fec_status_tx,
 			resume_pending,
+			sink: Arc::new(sink_tx),
 		})
 	}
 }
@@ -650,6 +714,7 @@ fn spawn_handle_video_packets(
 	reset_tx: broadcast::Sender<u32>,
 	resume_pending: Arc<AtomicBool>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
+	mut sink: watch::Receiver<VideoSink>,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop_session_manager).await {
@@ -667,19 +732,53 @@ fn spawn_handle_video_packets(
 		let _stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::VideoPacketHandlerStopped);
 		let _delay_stop = stop_session_manager.delay_shutdown_token();
 
+		let mut sink_open = true;
 		while !stop_session_manager.is_shutdown_triggered() {
 			tokio::select! {
+				changed = sink.changed(), if sink_open => {
+					if changed.is_err() {
+						sink_open = false;
+						continue;
+					}
+					// A browser has no PING to wait for: reset the stream now, so its first
+					// frame is a key frame.
+					if matches!(*sink.borrow_and_update(), VideoSink::Browser(_)) {
+						reset_epoch += 1;
+						let _ = reset_tx.send(reset_epoch);
+					}
+				},
 				batch = stop_session_manager.wrap_cancel(packet_rx.recv()) => {
 					match batch {
 						Ok(Some(batch)) => {
 							// Taking the batch frees its frame's in-flight slot, so a slow
 							// send doesn't hold back encoding; a stall still fills the
 							// slots with the batches queued behind it.
-							let (epoch, shards) = batch.into_parts();
+							let (epoch, payload) = batch.into_parts();
+							// Frames from before a reset would reach the new client with old
+							// frame numbers, making it drop the reset frames as stale.
+							if epoch < reset_epoch {
+								continue;
+							}
+							let shards = match payload {
+								BatchPayload::Shards(shards) => shards,
+								BatchPayload::Encoded(frame) => {
+									let browser = match &*sink.borrow() {
+										VideoSink::Browser(browser) => browser.clone(),
+										VideoSink::GameStream => continue,
+									};
+									// Waiting here is the backpressure: the batches queue behind
+									// this one and the pipeline drops new captures.
+									match stop_session_manager.wrap_cancel(browser.send(frame)).await {
+										Ok(_) => continue,
+										Err(_) => break,
+									}
+								},
+							};
+							if !matches!(*sink.borrow(), VideoSink::GameStream) {
+								continue;
+							}
 							if let Some(addr) = client_address {
-								// Frames from before a resume's reset would reach the new client
-								// with old frame numbers, making it drop the reset frames as stale.
-								if epoch < reset_epoch || shards.shard_count() == 0 {
+								if shards.shard_count() == 0 {
 									continue;
 								}
 
@@ -761,6 +860,7 @@ mod tests {
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
 			stop.clone(),
+			watch::channel(VideoSink::GameStream).1,
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
@@ -786,6 +886,7 @@ mod tests {
 			reset_tx,
 			Arc::new(AtomicBool::new(false)),
 			stop.clone(),
+			watch::channel(VideoSink::GameStream).1,
 		);
 
 		let in_flight = Arc::new(AtomicUsize::new(0));
@@ -816,6 +917,19 @@ mod tests {
 		assert_eq!(keyframe_burst_bytes(80_000_000, 120), 83_333 * KEYFRAME_BURST_FRAMES);
 		// A zero frame rate doesn't divide by zero.
 		assert_eq!(keyframe_burst_bytes(8_000, 0), 1_000 * KEYFRAME_BURST_FRAMES);
+	}
+
+	#[test]
+	fn video_bitrate_leaves_room_for_fec_audio_and_overhead() {
+		// Sunshine's numbers for 20 Mb/s, 20% FEC and high-quality stereo.
+		assert_eq!(video_bitrate_within(20_000_000, 20, 512_000), 14_988_000);
+		// At a low bitrate the caps keep most of it for video.
+		assert_eq!(video_bitrate_within(1_000_000, 20, 512_000), 576_000);
+		// FEC over 80% isn't taken off.
+		assert_eq!(video_bitrate_within(20_000_000, 90, 512_000), 18_988_000);
+		// The largest bitrate a client can ask for doesn't overflow.
+		let largest = u32::MAX as usize;
+		assert!(video_bitrate_within(largest, 0, 0) < largest);
 	}
 
 	fn config(max_packet_size: usize) -> VideoStreamConfig {

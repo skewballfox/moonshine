@@ -18,17 +18,18 @@ use async_shutdown::ShutdownManager;
 use smithay::backend::allocator::Buffer;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::gpu::GpuContext;
 use crate::session::SessionKeysReceiver;
 use crate::session::compositor::CompositorFrames;
 use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeState, color_space, hdr_metadata};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartWaiter;
 
-use crate::session::stream::video::packetizer::Packetizer;
+use crate::session::stream::video::packetizer::{FrameType, Packetizer};
 use crate::session::stream::video::shard_batch::ShardBatch;
 use crate::session::stream::video::{
-	FrameStats, RateControlMode, StatsSender, StreamInfo, VideoChromaSampling, VideoDynamicRange, VideoFormat,
-	VideoStreamConfig, VideoStreamContext,
+	EncodedFrame, FrameStats, RateControlMode, StatsSender, StreamInfo, VideoChromaSampling, VideoDynamicRange,
+	VideoFormat, VideoSink, VideoStreamConfig, VideoStreamContext,
 };
 
 pub(crate) use dmabuf::KcmpProbe;
@@ -36,7 +37,7 @@ use dmabuf::{DmaBufImporter, DmaBufPlane};
 
 use pixelforge::{
 	ChromaFormat, Codec, ColorRange, ColorSpec, EncodeConfig, EncodeFuture, Encoder, EncoderTuningMode, Frame,
-	PixelForgeError, RateControl, RgbFormat, RgbSource, Source, StreamColor, VideoContext, VideoContextBuilder,
+	PixelForgeError, RateControl, RgbFormat, RgbSource, Source, StreamColor, VideoContext,
 };
 
 /// Maximum number of frames in flight (submitted to the encoder but not yet
@@ -116,6 +117,15 @@ fn frame_colors(frame: FrameColorSpace, full_range: bool) -> (ColorSpec, StreamC
 /// Whether the encoder currently writes an HDR10 stream.
 fn is_hdr(encoder: &Encoder) -> bool {
 	matches!(encoder.config().color, StreamColor::Hdr10 { .. })
+}
+
+/// Whether an invalidation request for the lost display orders `first..=last`
+/// repeats the last one answered, `answered = (its first lost display order,
+/// the display order of the frame answering it)`. The client reports every frame
+/// it drops until that answer reaches it; a request that reaches the answering
+/// frame means the answer was lost too.
+fn covered_by(answered: Option<(u64, u64)>, first: u64, last: u64) -> bool {
+	answered.is_some_and(|(answered_first, answer)| first >= answered_first && last < answer)
 }
 
 pub(crate) struct VideoPipeline {}
@@ -299,19 +309,27 @@ const MAX_ESTIMATE_PERCENT: u32 = 400;
 /// limit.
 pub(super) struct PacketBatch {
 	epoch: u32,
-	shards: ShardBatch,
+	payload: BatchPayload,
 	in_flight: InFlightGuard,
+}
+
+/// What a [`PacketBatch`] carries, for the sink that was current when the frame was encoded.
+pub(super) enum BatchPayload {
+	/// GameStream packets: FEC shards, encrypted when the client asked for it.
+	Shards(ShardBatch),
+	/// The encoded frame itself, for a sink that does its own framing (the browser).
+	Encoded(EncodedFrame),
 }
 
 impl PacketBatch {
 	/// Release the frame's in-flight slot and return the reset epoch the frame
-	/// was packetized in (see [`ConsumerMessage::ResetCounters`]) and its shards.
+	/// was packetized in (see [`ConsumerMessage::ResetCounters`]) and its payload.
 	///
 	/// The slot is released here, when the sender dequeues the batch, not when
 	/// its shards are sent or leave the host.
-	pub(super) fn into_parts(self) -> (u32, ShardBatch) {
+	pub(super) fn into_parts(self) -> (u32, BatchPayload) {
 		drop(self.in_flight);
-		(self.epoch, self.shards)
+		(self.epoch, self.payload)
 	}
 
 	/// An empty batch holding a new in-flight slot, as the encoding thread and
@@ -321,7 +339,7 @@ impl PacketBatch {
 		in_flight.fetch_add(1, Ordering::Relaxed);
 		Self {
 			epoch: 0,
-			shards: ShardBatch::empty(),
+			payload: BatchPayload::Shards(ShardBatch::empty()),
 			in_flight: InFlightGuard(in_flight.clone()),
 		}
 	}
@@ -357,6 +375,7 @@ async fn run_packet_consumer(
 	mut packetizer: Packetizer,
 	ctx: VideoStreamContext,
 	config: VideoStreamConfig,
+	sink: watch::Receiver<VideoSink>,
 ) {
 	let mut frame_number = 0u32;
 	let mut sequence_number = 0u32;
@@ -443,25 +462,44 @@ async fn run_packet_consumer(
 		let processing_latency = t_start.duration_since(frame_context.created_at);
 		let latency_100us = (processing_latency.as_micros() / 100).min(u16::MAX as u128) as u16;
 
-		let shards = match packetizer.packetize(
-			&packet.data,
-			is_key_frame,
-			ctx.packet_size,
-			ctx.minimum_fec_packets,
-			config.fec_percentage,
-			frame_number,
-			&mut sequence_number,
-			rtp_timestamp,
-			latency_100us,
-		) {
-			Ok(shards) => shards,
-			// Drop just this frame rather than tearing down the session: the
-			// client sees a gap (the frame number was already consumed) and
-			// requests an IDR, which recovers the stream.
-			Err(()) => {
-				tracing::warn!("Failed to packetize encoded frame");
-				continue;
-			},
+		let frame_type = if is_key_frame {
+			FrameType::Key
+		} else if packet.is_recovery_frame {
+			FrameType::Recovery
+		} else {
+			FrameType::Predicted
+		};
+		// A browser frames the stream itself, so it gets the encoded frame as it is.
+		let to_browser = matches!(*sink.borrow(), VideoSink::Browser(_));
+		let payload = if to_browser {
+			BatchPayload::Encoded(EncodedFrame {
+				data: std::mem::take(&mut packet.data),
+				key_frame: is_key_frame,
+				recovery: packet.is_recovery_frame,
+				frame_number,
+				captured_at: frame_context.created_at,
+			})
+		} else {
+			match packetizer.packetize(
+				&packet.data,
+				frame_type,
+				ctx.packet_size,
+				ctx.minimum_fec_packets,
+				config.fec_percentage,
+				frame_number,
+				&mut sequence_number,
+				rtp_timestamp,
+				latency_100us,
+			) {
+				Ok(shards) => BatchPayload::Shards(shards),
+				// Drop just this frame rather than tearing down the session: the
+				// client sees a gap (the frame number was already consumed) and
+				// requests an IDR, which recovers the stream.
+				Err(()) => {
+					tracing::warn!("Failed to packetize encoded frame");
+					continue;
+				},
+			}
 		};
 
 		let t_packetized = std::time::Instant::now();
@@ -472,7 +510,7 @@ async fn run_packet_consumer(
 		// video-pipeline shutdown token and tears the session down.
 		let batch = PacketBatch {
 			epoch: reset_epoch,
-			shards,
+			payload,
 			in_flight: in_flight_slot,
 		};
 		if packet_tx.send(batch).await.is_err() {
@@ -554,6 +592,7 @@ impl VideoPipeline {
 	#[allow(clippy::too_many_arguments)]
 	pub fn new(
 		frames: CompositorFrames,
+		gpu: GpuContext,
 		config: VideoStreamConfig,
 		context: VideoStreamContext,
 		keys_rx: SessionKeysReceiver,
@@ -567,10 +606,12 @@ impl VideoPipeline {
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		start: StartWaiter,
 		stats_tx: StatsSender,
+		sink: watch::Receiver<VideoSink>,
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing video pipeline.");
 
 		let inner = VideoPipelineInner {
+			gpu,
 			config,
 			context,
 			keys_rx,
@@ -597,6 +638,7 @@ impl VideoPipeline {
 					hdr_metadata_tx,
 					start,
 					stats_tx,
+					sink,
 				);
 			})
 			.map_err(|e| tracing::error!("Failed to start video pipeline thread: {e}"))?;
@@ -615,6 +657,7 @@ impl Drop for StreamStoppedOnDrop {
 }
 
 struct VideoPipelineInner {
+	gpu: GpuContext,
 	config: VideoStreamConfig,
 	context: VideoStreamContext,
 	keys_rx: SessionKeysReceiver,
@@ -636,6 +679,7 @@ impl VideoPipelineInner {
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		mut start: StartWaiter,
 		stats_tx: StatsSender,
+		sink: watch::Receiver<VideoSink>,
 	) {
 		tracing::debug!("Starting video pipeline.");
 
@@ -684,6 +728,7 @@ impl VideoPipelineInner {
 			stop_session_manager,
 			hdr_metadata_tx,
 			stats_tx,
+			sink,
 		) {
 			tracing::error!("Video encoding loop failed: {e}");
 		}
@@ -694,9 +739,11 @@ impl VideoPipelineInner {
 	fn create_encoder(&self) -> Result<(VideoContext, Encoder), String> {
 		let ctx = &self.context;
 
-		// Create Vulkan video context.
-		let context = VideoContextBuilder::new()
-			.build()
+		// A new video context (its own device) on the process-wide instance (see
+		// `crate::gpu`).
+		let context = self
+			.gpu
+			.video_context()
 			.map_err(|e| format!("Failed to create video context: {e}"))?;
 
 		// Convert our video format to pixelforge's codec.
@@ -747,6 +794,10 @@ impl VideoPipelineInner {
 		.with_frame_rate(ctx.fps, 1)
 		.with_gop_size(0) // Infinite GOP, we'll request IDR frames manually
 		.with_max_reference_frames(ctx.max_reference_frames)
+		// Each reference predicted from costs encode time (RADV H.264 takes ~75%
+		// longer with two than with one); invalidation recovers from the whole
+		// window either way.
+		.with_active_reference_frames(1)
 		.with_virtual_buffer_size_ms(1000 / ctx.fps)
 		.with_initial_virtual_buffer_size_ms(0);
 
@@ -783,6 +834,7 @@ impl VideoPipelineInner {
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		stats_tx: StatsSender,
+		sink: watch::Receiver<VideoSink>,
 	) -> Result<(), String> {
 		let ctx = &self.context;
 
@@ -831,6 +883,7 @@ impl VideoPipelineInner {
 				packetizer,
 				ctx,
 				config,
+				sink,
 			))
 		};
 
@@ -865,9 +918,15 @@ impl VideoPipelineInner {
 		// carry; `frame_number_base` is the display order of the first frame of
 		// the current epoch and advances on reset (which restarts the consumer's
 		// numbering). A rare readback drop can skew this by a frame, which at
-		// worst over-invalidates into a (safe) IDR.
+		// worst over-invalidates into a (safe) IDR, or makes `covered_by` skip a new
+		// loss until the client's reports pass the last answer (a short delay).
 		let mut submitted_count: u64 = 0;
 		let mut frame_number_base: u64 = 0;
+		// The last invalidation answered, for `covered_by`.
+		let mut last_invalidation: Option<(u64, u64)> = None;
+		// An invalidation recovered and its recovery frame isn't submitted yet: the client
+		// drops every frame until it arrives, so a static screen re-encodes the last frame.
+		let mut pending_recovery = false;
 
 		// Track the last HDR mode state sent to the control stream.
 		let mut last_hdr_state = HdrModeState {
@@ -904,6 +963,8 @@ impl VideoPipelineInner {
 				// The next submitted frame becomes the consumer's frame 1 of the
 				// new epoch; anchor the invalidation index mapping to it.
 				frame_number_base = submitted_count;
+				last_invalidation = None;
+				pending_recovery = false;
 				encoder.request_idr();
 				pending_idr = true;
 			}
@@ -937,12 +998,25 @@ impl VideoPipelineInner {
 			// falls back to an IDR when no reference survives).
 			loop {
 				match invalidate_request_rx.try_recv() {
-					Ok((first, _last)) => {
+					Ok((first, last)) => {
 						let first_display_order = frame_number_base + (first.max(1) as u64 - 1);
+						let last_display_order = frame_number_base + (last.max(1) as u64 - 1);
+						if covered_by(last_invalidation, first_display_order, last_display_order) {
+							tracing::trace!(
+								"Skipping reference frame invalidation from client frame {first}, already answered"
+							);
+							continue;
+						}
 						tracing::debug!(
 							"Reference frame invalidation requested from client frame {first} (display order {first_display_order})"
 						);
-						encoder.invalidate_reference_frames(first_display_order);
+						// The encoder falls back to an IDR when no reference from before the loss is left.
+						if encoder.invalidate_reference_frames(first_display_order) {
+							pending_recovery = true;
+						} else {
+							pending_idr = true;
+						}
+						last_invalidation = Some((first_display_order, submitted_count));
 						if let Some(adaptation) = &mut loss_adaptation {
 							adaptation.on_loss(std::time::Instant::now());
 						}
@@ -983,10 +1057,10 @@ impl VideoPipelineInner {
 				Ok(frame) => Some(frame),
 				Err(ferriscope::RecvTimeoutError::Timeout) => {
 					// No frame received within timeout.
-					// If we have a pending IDR request, re-encode the last frame,
-					// which the encoder still holds in its input image.
-					if pending_idr && has_encoded {
-						tracing::debug!("Re-encoding last frame for IDR request (no re-import)");
+					// If the client waits for an IDR or a recovery frame, re-encode the
+					// last frame, which the encoder still holds in its input image.
+					if (pending_idr || pending_recovery) && has_encoded {
+						tracing::debug!("Re-encoding last frame for IDR or recovery (no re-import)");
 						// Use current time as created_at for the re-encoded IDR (no actual frame).
 						let now = std::time::Instant::now();
 						match encoder.repeat() {
@@ -1009,12 +1083,20 @@ impl VideoPipelineInner {
 								// it or the consumer drops it.
 								in_flight.fetch_add(1, Ordering::Relaxed);
 								submitted_count += 1;
+								pending_recovery = false;
 								let _ = frame_ctx_tx.blocking_send(ConsumerMessage::Frame(frame_context, future));
 							},
 							Err(PixelForgeError::DeviceLost) => {
 								return Err("Failed to re-encode frame for IDR request: the GPU was lost".to_string());
 							},
-							Err(e) => tracing::warn!("Failed to re-encode frame for IDR request: {e}"),
+							Err(e) => {
+								tracing::warn!("Failed to re-encode frame for IDR or recovery: {e}");
+								// Don't retry every interval: make the next captured frame an IDR.
+								if pending_recovery {
+									pending_recovery = false;
+									encoder.request_idr();
+								}
+							},
 						}
 					}
 					if !pending_idr && last_frame_time.elapsed() > std::time::Duration::from_secs(5) {
@@ -1238,6 +1320,7 @@ impl VideoPipelineInner {
 						// it or the consumer drops it.
 						in_flight.fetch_add(1, Ordering::Relaxed);
 						submitted_count += 1;
+						pending_recovery = false;
 						let consumer_gone = frame_ctx_tx
 							.blocking_send(ConsumerMessage::Frame(frame_context, future))
 							.is_err();
@@ -1289,6 +1372,7 @@ impl VideoPipelineInner {
 
 #[cfg(test)]
 mod tests {
+	use super::covered_by;
 	use super::drm_fourcc_to_input;
 	use ash::vk;
 	use pixelforge::RgbFormat;
@@ -1302,6 +1386,19 @@ mod tests {
 	const XBGR2101010: u32 = 0x30334258; // "XB30"
 	const ABGR16161616F: u32 = 0x48344241; // "AB4H"
 	const XBGR16161616F: u32 = 0x48344258; // "XB4H"
+
+	#[test]
+	fn covered_by_skips_only_repeats_of_the_answered_loss() {
+		// The loss from display order 10 was answered by the frame at 20.
+		let answered = Some((10, 20));
+		assert!(covered_by(answered, 10, 10));
+		assert!(covered_by(answered, 12, 19));
+		// The answer itself was lost.
+		assert!(!covered_by(answered, 12, 20));
+		// Loss from before the answered one.
+		assert!(!covered_by(answered, 8, 9));
+		assert!(!covered_by(None, 1, 2));
+	}
 
 	#[test]
 	fn drm_fourcc_abgr_xbgr_8bit_maps_to_rgba() {

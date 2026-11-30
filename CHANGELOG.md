@@ -9,10 +9,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A guide in the control panel for new users. It darkens the page except one part and tells what that part does. It opens by itself at start until you turn it off.
+
+### Fixed
+
+- Let Steam quit from its power menu with Steam integration on. Moonshine now installs `/usr/lib/moonshine/steamos-session-select` and puts it first in Steam's PATH, so "Switch to Desktop" shuts Steam down and ends the session.
+
+## [v0.19.2] - 26-11-2026
+
+### Changed
+
+- `/submit-pin` no longer needs a `uniqueid`: without one, the PIN goes to the pairing request that waits for it, so pairing from the command line is `curl -X POST http://localhost:47989/submit-pin -d pin=<PIN>`. It answers 404 if no request waits and 409 if several do, @porkloin (#280)
+
+### Fixed
+
+- Fix HEVC streams that freeze on the first frames on iOS (Moonlight and VoidLink) when the client lets the host choose the reference frames. The encoder now holds only the references that the stream's level allows (5 at 4K), and 4K at 120 fps gets level 5.2 instead of 5.1. H.264 keeps its DPB within its level too.
+- Keep the stream within the bitrate the client asks for: video is encoded below it, so FEC, audio and packet overhead fit inside it, as Sunshine does, @porkloin (#278)
+- Refuse a PIN for a pairing request that already has one, or that asked more than 5 minutes ago, instead of answering that it was accepted while nothing paired, @porkloin (#280)
+- Finish pairing when the PIN arrives right after the pairing request, instead of waiting forever (#280)
+- Refuse a PIN on `/submit-pin` that is not 4 digits, as the control panel does (#280)
+- Run the Nix service in the `moonshine` group and enable polkit, so it can keep the computer awake.
+
+## [v0.19.1] - 23-11-2026
+
+### Added
+
+- Pick the installation method in `moonshine-install.sh`: the AUR on Arch, the `.deb` on Debian and Ubuntu, the `.rpm` on Fedora, a layered `.rpm` on Fedora Atomic (Bazzite, Silverblue), and `/opt` on SteamOS and other distros. Run it again to upgrade, or with `--uninstall` to remove moonshine.
+- Publish `SHA256SUMS` with each release. The install script checks each download against it.
+- Animate the moonbeam in the control panel's banner while a client streams.
+
+## [v0.19.0] - 21-11-2026
+
+### Added
+
+- Add `moonshine-gamescope`, to run a game in gamescope at the client's resolution. (@BigDiaB)
+- Use the host's keyboard layout when none is configured.
+
+### Changed
+
+- Update pixelforge to 0.13.0. (#276, @porkloin)
+
+### Fixed
+
+- Answer each frame loss once, not again each time the client reports it before the answer reaches it.
+- Send the frame that recovers from a reference frame invalidation as frame type 5. The client drops every frame until it gets one, so each invalidation ended in an IDR.
+- Re-send the last frame when the screen doesn't change and the client waits for a recovery frame, as for an IDR, or for the IDR sent when the encoder can't recover from an invalidation.
+- Hold 150 ms of reference frames (4 to 16) when the client leaves the count to the host, as Moonlight does when its decoder can recover from an invalidation, and predict from one of them. With the single reference held before, every invalidation fell back to an IDR.
+- Hide the small tray window that Wine shows at the top-left in some games, such as Ubisoft games, which could also take the mouse focus from the game, by updating ferriscope to v0.2.1. (#277)
+- Show a game that a Steam launch option wraps, such as `moonshine-gamescope %command%`, instead of Steam's loading screen, by updating ferriscope to v0.2.2.
+- Report the pair status from the client certificate.
+- Keep one Vulkan instance per process for all sessions.
+- Give `moonshine-bench` its own unit, PulseAudio socket and video port.
+
+## [v0.18.0] - 17-11-2026
+
+### Added
+
 - Add a web control panel at http://localhost:47990, in the new `moonshine-ui` crate. It shows the stream with live graphs, the health checks and the logs, pairs and manages devices, edits applications, scanners and settings in `config.toml`, and restarts Moonshine. Configure it in the new `[ui]` table; by default only this computer can open it. To open it through a reverse proxy, list its name in `allowed_hosts`.
 - Add `hidden_applications` to hide scanned applications from clients.
 - Add a `working_directory` option to applications, the directory the application starts in. (#264)
 - Add a Faugus Launcher application scanner. Games start in the folder holding their executable, as they do from Faugus' own window. (#264, @istvnurbn)
+- Add `--output json` to `moonshine-bench`: one machine-readable result on stdout, with a format `version`, for single runs and the matrix, also for runs that fail. (#260, @repparw)
+
+### Changed
+
+- Log `moonshine-bench` to stderr, so stdout holds only the result. (#260)
+
+### Fixed
+
+- Give the default Steam application Steam integration, so its overlay and focus work.
+- Hide the gamescope session from Steam when Steam integration is off, so Steam acts as on a desktop: its power menu has "Exit Big Picture Mode", not "Switch to Desktop".
+- Fix the stream freezing at the first pen or stylus contact from a client, by updating ferriscope-smithay to v0.7.3.
+- Fix cursors of Wayland applications, such as a nested COSMIC, being drawn in pieces, by updating ferriscope-smithay to v0.7.3.
 
 ## [v0.17.2] - 15-11-2026
 
