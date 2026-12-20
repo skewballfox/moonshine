@@ -14,7 +14,9 @@
 //! final.
 //!
 //! On `remove`, sysfs is already gone, so the task keeps the nodes it added and matches `remove`
-//! events on the node name.
+//! events on the node name. When it misses a `remove` (udevd's events do not reach a container
+//! with its own network), the sandbox keeps the deleted node; a node that comes back under the
+//! same name still replaces it, as the task knows it by its new inode.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
@@ -95,12 +97,16 @@ impl DeviceTask {
 					tag,
 					helper,
 					host_gamepads,
+					inodes: bound
+						.iter()
+						.filter_map(|node| Some((node.clone(), inode(node)?)))
+						.collect(),
 					bound: bound.into_iter().collect(),
 					added: BTreeSet::new(),
 					expected: HashMap::new(),
 					announcements: thread_announcements,
 				}
-				.run(&monitor, &stop_rx, &wake_rx)
+				.run(&monitor, &stop_rx, &wake_rx);
 			})
 			.map_err(|e| tracing::error!("Failed to start the device thread: {e}"))?;
 		Ok(Self {
@@ -134,6 +140,9 @@ struct Task {
 	bound: BTreeSet<String>,
 	/// The nodes that the device helper added.
 	added: BTreeSet<String>,
+	/// The host inode of each node in `bound` and `added`, when it was bound. A node of the same
+	/// name with another inode is a new device: the sandbox still has the deleted node.
+	inodes: HashMap<String, u64>,
 	/// Announced nodes that wait for udevd, with the time they were announced.
 	expected: HashMap<String, Instant>,
 	announcements: Arc<Announcements>,
@@ -236,14 +245,7 @@ impl Task {
 					self.add(&node);
 				}
 			},
-			"remove" => {
-				self.expected.remove(&node);
-				// `|`, not `||`: remove it from both sets.
-				if self.added.remove(&node) | self.bound.remove(&node) {
-					request(&self.helper, &format!("remove {node}"));
-					tracing::debug!(node, "Removed a device node from the sandbox.");
-				}
-			},
+			"remove" => self.remove(&node),
 			_ => {},
 		}
 	}
@@ -263,15 +265,48 @@ impl Task {
 		}
 	}
 
+	fn remove(&mut self, node: &str) {
+		self.expected.remove(node);
+		self.inodes.remove(node);
+		// `|`, not `||`: remove it from both sets.
+		if self.added.remove(node) | self.bound.remove(node) {
+			request(&self.helper, &format!("remove {node}"));
+			tracing::debug!(node, "Removed a device node from the sandbox.");
+		}
+	}
+
 	fn add(&mut self, node: &str) {
+		let current = inode(node);
 		if self.added.contains(node) || self.bound.contains(node) {
-			return;
+			// The node was deleted and made again (a pad that went away and came back under the
+			// same name), and the deletion was missed: the sandbox still has the deleted node, and
+			// the application must see the new one appear.
+			if !is_replaced(self.inodes.get(node).copied(), current) {
+				return;
+			}
+			tracing::debug!(node, "A device node of the sandbox was replaced on the host.");
+			self.remove(node);
 		}
 		if request(&self.helper, &format!("add {node}")) {
 			tracing::debug!(node, "Added a device node to the sandbox.");
 			self.added.insert(node.to_string());
+			if let Some(current) = current {
+				self.inodes.insert(node.to_string(), current);
+			}
 		}
 	}
+}
+
+/// The host inode of a node. devtmpfs does not reuse inode numbers, so a node made again has
+/// another one.
+fn inode(node: &str) -> Option<u64> {
+	rustix::fs::stat(node).ok().map(|stat| stat.st_ino)
+}
+
+/// Whether a node bound with inode `bound` now has inode `current`, so is another node. Unknown
+/// inodes are not a replacement.
+fn is_replaced(bound: Option<u64>, current: Option<u64>) -> bool {
+	matches!((bound, current), (Some(bound), Some(current)) if bound != current)
 }
 
 /// Whether udevd has processed a node: its database entry (`/run/udev/data/c<major>:<minor>`)
@@ -475,6 +510,28 @@ fn open_monitor() -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_node_with_another_inode_is_replaced() {
+		assert!(is_replaced(Some(7), Some(8)));
+		assert!(!is_replaced(Some(7), Some(7)));
+		assert!(!is_replaced(None, Some(8)));
+		assert!(!is_replaced(Some(7), None));
+	}
+
+	#[test]
+	fn a_file_made_again_has_another_inode() {
+		let temporary = tempfile::tempdir().unwrap();
+		let file = temporary.path().join("event7");
+		let file_name = file.to_string_lossy().into_owned();
+		std::fs::write(&file, b"").unwrap();
+		let before = inode(&file_name);
+		// Keep the old inode alive, as the sandbox's mount does, so it cannot be reused.
+		let _held = std::fs::File::open(&file).unwrap();
+		std::fs::remove_file(&file).unwrap();
+		std::fs::write(&file, b"").unwrap();
+		assert!(is_replaced(before, inode(&file_name)));
+	}
 
 	fn message(properties: &[&str]) -> Vec<u8> {
 		let mut body = Vec::new();
