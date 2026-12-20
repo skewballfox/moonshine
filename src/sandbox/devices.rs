@@ -25,7 +25,9 @@
 //!   uinput proxy for the devices that the application creates;
 //! - removed nodes still go: the task also watches `/dev` and `/dev/input` with inotify, and
 //!   removes a node from the sandbox when it is deleted. Otherwise the sandbox would keep the old
-//!   node, which opens whatever device gets its device number next;
+//!   node, which opens whatever device gets its device number next. Where that watch is not
+//!   allowed (a mandatory access control policy can refuse it), a node that comes back under the
+//!   same name still replaces the old one: the task knows it by its new inode;
 //! - without udevd's database (`/run/udev`) either, a node is ready once Moonshine may open it,
 //!   which udevd's rules allow (see [`node_ready`]);
 //! - the computer's own controllers (`host_gamepads`) and the host's new nodes directly in `/dev`
@@ -382,7 +384,10 @@ impl Deletions {
 				Ok(wd) => {
 					watched.insert(wd, (*folder).to_string());
 				},
-				Err(e) => tracing::debug!("Cannot watch {folder}: {e}"),
+				Err(e) => tracing::warn!(
+					"Cannot watch {folder} for deleted device nodes, so the sandbox notices them only \
+					 when a node of the same name comes back: {e}"
+				),
 			}
 		}
 		Ok(Self { fd, folders: watched })
